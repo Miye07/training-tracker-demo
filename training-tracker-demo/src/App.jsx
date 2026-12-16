@@ -111,7 +111,9 @@ const DEFAULT_ACTIONS = [
 
 /* ---------- helpers ---------- */
 
-const todayStr = () => new Date().toISOString().slice(0, 10);
+// Local calendar date as YYYY-MM-DD. toISOString() alone gives the UTC date, which is a day off around midnight.
+const isoDay = (d) => new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+const todayStr = () => isoDay(new Date());
 const fmtShort = (d) => {
   const dt = new Date(d + "T00:00");
   return dt.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
@@ -289,7 +291,8 @@ function buildCoachNotes(data) {
       })
       .filter(Boolean);
     if (pts.length >= 5) {
-      const cut = new Date(Date.now() - 28 * 86400000).toISOString().slice(0, 10);
+      const c28 = new Date(); c28.setDate(c28.getDate() - 28);
+      const cut = isoDay(c28);
       const recent = pts.filter((p) => p.date >= cut);
       const older = pts.filter((p) => p.date < cut);
       if (recent.length >= 2 && older.length >= 2) {
@@ -328,7 +331,7 @@ function buildCoachNotes(data) {
 
 function buildDemoData() {
   const DAY = 86400000;
-  const iso = (t) => new Date(t).toISOString().slice(0, 10);
+  const iso = (t) => isoDay(new Date(t));
   const now = new Date(); now.setHours(12, 0, 0, 0);
   const monday = new Date(now); monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
   const offsets = { mon: 0, tue: 1, wed: 2, thu: 3, fri: 4 };
@@ -405,6 +408,10 @@ async function pushBackup(next) {
     let backups = [];
     const raw = await store.get(BACKUP_KEY);
     if (raw) backups = JSON.parse(raw);
+    // Skip if the newest backup is under 6h old and has the same session count, so quick edits
+    // don't push the older snapshots out of the 5 slots.
+    const lastB = backups[backups.length - 1];
+    if (lastB && Date.now() - lastB.ts < 6 * 3600 * 1000 && lastB.data?.sessions?.length === next.sessions.length) return;
     backups.push({ ts: Date.now(), data: next });
     if (backups.length > 5) backups = backups.slice(backups.length - 5);
     await store.set(BACKUP_KEY, JSON.stringify(backups));
@@ -441,7 +448,7 @@ export default function App() {
 
   if (!data)
     return (
-      <div style={{ minHeight: "100vh", background: "#0D0D10", display: "flex", alignItems: "center", justifyContent: "center", color: "#6E6E78", fontFamily: "sans-serif" }}>
+      <div style={{ minHeight: "100vh", background: "#0D0D10", display: "flex", alignItems: "center", justifyContent: "center", color: "#8A8A94", fontFamily: "sans-serif" }}>
         Loading…
       </div>
     );
@@ -579,7 +586,7 @@ function Today({ data, save, setTab }) {
 
       <div className="statRow">
         <div className="card stat">
-          <div className="statNum">{bwLast.kg}<span className="statUnit">kg</span></div>
+          <div className="statNum">{bwLast ? bwLast.kg : "–"}<span className="statUnit">kg</span></div>
           <div className="statLbl">bodyweight → {BW_TARGET}</div>
           <div className="bwInputRow">
             <input className="miniInput" type="number" inputMode="decimal" placeholder="log" value={bwInput}
@@ -636,7 +643,7 @@ function LiftBar({ lift, current, target }) {
 }
 
 function CoachNote({ n }) {
-  const c = n.level === "warn" ? "#E8B93B" : n.level === "go" ? "#3DA35D" : "#6E6E78";
+  const c = n.level === "warn" ? "#E8B93B" : n.level === "go" ? "#3DA35D" : "#8A8A94";
   return (
     <div className="note">
       <span className="noteDot" style={{ background: c }} />
@@ -840,9 +847,9 @@ function DaySession({ dayKey, data, save }) {
           )}
           {analysis.infos.length > 0 && (
             <>
-              <div className="flagHead" style={{ color: "#6E6E78" }}>Notes</div>
+              <div className="flagHead" style={{ color: "#8A8A94" }}>Notes</div>
               {analysis.infos.map((t, i) => (
-                <div className="note" key={"i" + i}><span className="noteDot" style={{ background: "#6E6E78" }} /><span>{t}</span></div>
+                <div className="note" key={"i" + i}><span className="noteDot" style={{ background: "#8A8A94" }} /><span>{t}</span></div>
               ))}
             </>
           )}
@@ -949,7 +956,6 @@ function RestTimer() {
   useEffect(() => {
     if (!running || secs <= 0) return;
     const t = setTimeout(() => setSecs((s) => s - 1), 1000);
-    if (secs === 1) setRunning(false);
     return () => clearTimeout(t);
   }, [running, secs]);
   const mm = String(Math.floor(secs / 60));
@@ -961,6 +967,98 @@ function RestTimer() {
         <button key={t} className="miniBtn" onClick={() => { setSecs(t); setRunning(true); }}>{t / 60}m</button>
       ))}
       <button className="miniBtn" onClick={() => { setSecs(0); setRunning(false); }}>reset</button>
+    </div>
+  );
+}
+
+/* ---------- 12-month projection ---------- */
+
+// Typical kg-per-week change in your estimated 1RM, from the sessions you logged.
+// Uses the MIDDLE of all the week-or-more-apart pairs, so one great or awful day can't swing it.
+// Needs 4+ sessions spread over 3+ weeks, otherwise returns null.
+function trendPerWeek(pts) {
+  const t = pts.map((p) => new Date(p.date + "T00:00").getTime() / 604800000); // dates as weeks
+  if (pts.length < 4 || Math.max(...t) - Math.min(...t) < 3) return null;
+  const s = [];
+  for (let i = 0; i < pts.length; i++)
+    for (let j = i + 1; j < pts.length; j++)
+      if (t[j] - t[i] >= 1) s.push((pts[j].v - pts[i].v) / (t[j] - t[i]));
+  if (!s.length) return null;
+  s.sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+const LIFT_COLOR = { squat: "#E23D3D", bench: "#2E6FE0", deadlift: "#E8B93B" };
+
+// pts = { squat: [{ date, v }...], bench: [...], deadlift: [...] }, bests = current estimate per lift, goal = targets + goal date
+function YearProjection({ pts, bests, goal }) {
+  const rows = ["squat", "bench", "deadlift"].map((l) => {
+    const slope = trendPerWeek(pts[l]);
+    const now = Math.round(bests[l]);
+    const up = slope !== null && slope > 0.05;
+    // low = your weekly gain halves over the year, high = it holds (gains usually slow down)
+    return { l, slope, now, up, low: up ? Math.round(now + slope * 26) : now, high: up ? Math.round(now + slope * 52) : now };
+  });
+  const all = rows.every((r) => r.slope !== null);
+  const sum = (k) => rows.reduce((a, r) => a + r[k], 0);
+  const gap = goal.total - sum("now");
+  const weeksLeft = (new Date(goal.date + "T00:00") - Date.now()) / 604800000;
+  const pace = rows.reduce((a, r) => a + Math.max(0, r.slope || 0), 0);
+  const need = gap / weeksLeft;
+  const goalDate = new Date(goal.date + "T00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+
+  return (
+    <div className="card">
+      <div className="eyebrow" style={{ marginBottom: 10 }}>In 12 months at your pace</div>
+      {rows.map((r) => {
+        const span = Math.max(goal[r.l], r.high) - r.now || 1;
+        const pct = (v) => Math.max(0, Math.min(100, ((v - r.now) / span) * 100));
+        const c = LIFT_COLOR[r.l];
+        return (
+          <div className="yrRow" key={r.l}>
+            <div className="rowBetween">
+              <span className="liftName">{r.l}</span>
+              <span className="liftNums">
+                {r.slope === null ? "need more sessions" : r.up ? `${r.now} → ${r.low}–${r.high}kg` : `${r.now}kg · no upward trend yet`}
+              </span>
+            </div>
+            {r.slope !== null && (
+              <div className="yrTrack" role="img" aria-label={`${r.l}: now ${r.now}kg, in 12 months ${r.low} to ${r.high}kg, goal ${goal[r.l]}kg`}>
+                <span className="yrRange" style={{ left: pct(r.low) + "%", width: pct(r.high) - pct(r.low) + "%", background: c + "59" }} />
+                <span className="yrSolid" style={{ width: pct(r.low) + "%", background: c }} />
+                <span className="yrGoal" style={{ left: `calc(${pct(goal[r.l])}% - 1px)` }} />
+              </div>
+            )}
+            <div className="yrNote">
+              {r.slope === null
+                ? "Log 4+ sessions of this lift over 3+ weeks to get a trend."
+                : `${r.slope >= 0 ? "+" : ""}${r.slope.toFixed(1)} kg/week · goal ${goal[r.l]}kg`}
+            </div>
+          </div>
+        );
+      })}
+      <div className="yrTotal">
+        {all ? (
+          <>
+            <div className="rowBetween">
+              <span className="liftName">Total</span>
+              <span className="liftNums">{sum("now")} → {sum("low")}–{sum("high")}kg</span>
+            </div>
+            <div className="yrNote">
+              {gap <= 0 ? `Already past the ${goal.total}kg goal.`
+                : weeksLeft <= 0 ? `The goal date (${goalDate}) has passed.`
+                : `${goal.total}kg by ${goalDate} needs about +${need.toFixed(1)} kg/week across the three lifts. You're on +${pace.toFixed(1)}${pace >= need ? ", on pace." : ", behind pace."}`}
+            </div>
+          </>
+        ) : (
+          <div className="yrNote">The total appears once all three lifts have a trend.</div>
+        )}
+        <div className="yrNote" style={{ marginTop: 8 }}>
+          Bars run from where you are now to your goal: solid = your gains halve, light = your pace holds, white tick = goal.
+          This is a straight-line guess from your logged sessions, and strength gains usually slow down, so the low end is the safer number.
+        </div>
+      </div>
     </div>
   );
 }
@@ -987,7 +1085,7 @@ function Progress({ data }) {
     sessions.forEach((s) => {
       const d = new Date(s.date + "T00:00");
       const monday = new Date(d); monday.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-      const k = monday.toISOString().slice(0, 10);
+      const k = isoDay(monday);
       let t = 0;
       s.exercises.filter((e) => !e.skipped).forEach((ex) => ex.sets.forEach((st) => (t += (st.w || 0) * (st.r || 0))));
       map[k] = (map[k] || 0) + t;
@@ -1073,6 +1171,12 @@ function Progress({ data }) {
         })}
       </div>
 
+      <YearProjection
+        pts={{ squat: liftPoints("squat"), bench: liftPoints("bench"), deadlift: liftPoints("deadlift") }}
+        bests={bests}
+        goal={{ ...TARGETS, date: isoDay(MEET_DATE) }}
+      />
+
       <div className="chartTabs">
         {Object.entries({ squat: "SQ", bench: "BP", deadlift: "DL", tonnage: "VOL", rpe: "RPE", pain: "PAIN", bodyweight: "BW" }).map(([k, label]) => (
           <button key={k} className={"chartTab" + (view === k ? " active" : "")} onClick={() => setView(k)}>{label}</button>
@@ -1089,16 +1193,16 @@ function Progress({ data }) {
             {chart.type === "bar" ? (
               <BarChart data={chart.data} margin={{ top: 8, right: 8, left: -14, bottom: 0 }}>
                 <CartesianGrid stroke="#26262C" strokeDasharray="3 3" />
-                <XAxis dataKey="label" tick={{ fill: "#6E6E78", fontSize: 10 }} />
-                <YAxis tick={{ fill: "#6E6E78", fontSize: 10 }} />
+                <XAxis dataKey="label" tick={{ fill: "#8A8A94", fontSize: 10 }} />
+                <YAxis tick={{ fill: "#8A8A94", fontSize: 10 }} />
                 <Tooltip contentStyle={{ background: "#1A1A1F", border: "1px solid #26262C", borderRadius: 8, color: "#EDECE8" }} />
                 <Bar dataKey="v" fill={chart.color} radius={[4, 4, 0, 0]} />
               </BarChart>
             ) : (
               <LineChart data={chart.data} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                 <CartesianGrid stroke="#26262C" strokeDasharray="3 3" />
-                <XAxis dataKey="label" tick={{ fill: "#6E6E78", fontSize: 10 }} />
-                <YAxis tick={{ fill: "#6E6E78", fontSize: 10 }} domain={chart.domain || ["auto", "auto"]} />
+                <XAxis dataKey="label" tick={{ fill: "#8A8A94", fontSize: 10 }} />
+                <YAxis tick={{ fill: "#8A8A94", fontSize: 10 }} domain={chart.domain || ["auto", "auto"]} />
                 <Tooltip contentStyle={{ background: "#1A1A1F", border: "1px solid #26262C", borderRadius: 8, color: "#EDECE8" }} />
                 {chart.ref && <ReferenceLine y={chart.ref} stroke={chart.color} strokeDasharray="4 4" />}
                 <Line type="monotone" dataKey="v" stroke={chart.color} strokeWidth={2} dot={{ r: 3, fill: chart.color }} />
@@ -1212,7 +1316,7 @@ function Coach({ data, save }) {
               const blob = new Blob([json], { type: "application/json" });
               const url = URL.createObjectURL(blob);
               const a = document.createElement("a");
-              const stamp = new Date().toISOString().slice(0, 10);
+              const stamp = todayStr();
               a.href = url;
               a.download = `training-backup-${stamp}.json`;
               document.body.appendChild(a);
@@ -1271,13 +1375,13 @@ function Style() {
       }
       .brand { font-weight: 900; font-size: 26px; letter-spacing: 0.5px; font-stretch: 125%; }
       .accent { color: #E23D3D; }
-      .brandSub { color: #6E6E78; font-size: 11px; margin-top: 2px; }
+      .brandSub { color: #8A8A94; font-size: 11px; margin-top: 2px; }
       .countdown { text-align: right; }
       .countNum { font-family: 'JetBrains Mono', monospace; font-weight: 700; font-size: 24px; display: block; }
-      .countLbl { color: #6E6E78; font-size: 11px; }
+      .countLbl { color: #8A8A94; font-size: 11px; }
 
       .card { background: #16161B; border: 1px solid #22222A; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
-      .eyebrow { color: #6E6E78; font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 700; }
+      .eyebrow { color: #8A8A94; font-size: 11px; text-transform: uppercase; letter-spacing: 1.2px; font-weight: 700; }
       .rowBetween { display: flex; justify-content: space-between; align-items: baseline; }
 
       .sessionCard { background: linear-gradient(150deg, #1B1B22, #131318); }
@@ -1291,7 +1395,7 @@ function Style() {
       .btnPrimary:active { transform: scale(0.98); }
 
       .totalNum { font-family: 'JetBrains Mono', monospace; font-size: 40px; font-weight: 700; margin: 6px 0 12px; }
-      .totalUnit { font-size: 18px; color: #6E6E78; margin-left: 2px; }
+      .totalUnit { font-size: 18px; color: #8A8A94; margin-left: 2px; }
       .totalGap { font-size: 12px; color: #E8B93B; margin-left: 12px; font-family: 'Archivo'; }
 
       .liftBar { margin-bottom: 14px; }
@@ -1304,14 +1408,14 @@ function Style() {
       .plate { width: 9px; border-radius: 2px; margin-right: 2px; box-shadow: inset -2px 0 3px rgba(0,0,0,0.4); }
       .plate.ghost { background: transparent; border: 1px dashed #33333C; box-shadow: none; }
       .plateKey { display: flex; gap: 12px; margin-top: 2px; }
-      .keyItem { font-size: 10px; color: #6E6E78; display: flex; align-items: center; gap: 4px; font-family: 'JetBrains Mono', monospace; }
+      .keyItem { font-size: 10px; color: #8A8A94; display: flex; align-items: center; gap: 4px; font-family: 'JetBrains Mono', monospace; }
       .keyDot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 
       .statRow { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-bottom: 12px; }
       .stat { text-align: center; padding: 12px 6px; margin-bottom: 0; }
       .statNum { font-family: 'JetBrains Mono', monospace; font-size: 22px; font-weight: 700; }
-      .statUnit { font-size: 12px; color: #6E6E78; }
-      .statLbl { font-size: 10px; color: #6E6E78; margin-top: 3px; }
+      .statUnit { font-size: 12px; color: #8A8A94; }
+      .statLbl { font-size: 10px; color: #8A8A94; margin-top: 3px; }
       .bwInputRow { display: flex; gap: 4px; margin-top: 8px; justify-content: center; }
       .miniInput {
         width: 54px; background: #0D0D10; border: 1px solid #2A2A32; color: #EDECE8;
@@ -1327,11 +1431,11 @@ function Style() {
 
       .dayTabs { display: flex; gap: 6px; margin-bottom: 12px; }
       .dayTab {
-        flex: 1; background: #16161B; border: 1px solid #22222A; color: #6E6E78;
+        flex: 1; background: #16161B; border: 1px solid #22222A; color: #8A8A94;
         border-radius: 10px; padding: 9px 0; font-weight: 700; font-size: 12px; cursor: pointer; font-family: inherit;
       }
       .dayTab.active { background: #E23D3D; border-color: #E23D3D; color: #fff; }
-      .dayHint { font-size: 11px; color: #55555E; margin: -6px 0 12px; padding: 0 2px; }
+      .dayHint { font-size: 11px; color: #85858F; margin: -6px 0 12px; padding: 0 2px; }
 
       .exCard.isSkipped { opacity: 0.55; }
       .exNameInput {
@@ -1341,15 +1445,15 @@ function Style() {
       .exNameInput:focus { outline: none; border-bottom: 1px dashed #3A3A44; }
       .exBtnGroup { display: flex; gap: 6px; }
       .histSession { padding: 8px 0; border-top: 1px solid #1E1E24; }
-      .histDate { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #6E6E78; margin-bottom: 4px; }
+      .histDate { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8A8A94; margin-bottom: 4px; }
 
       .flagHead { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; font-weight: 700; margin: 10px 0 2px; }
       .progTrack { height: 8px; background: #0D0D10; border: 1px solid #22222A; border-radius: 5px; overflow: hidden; }
       .progFill { height: 100%; border-radius: 5px; transition: width 0.4s ease; }
-      .projText { font-size: 11px; color: #6E6E78; margin-top: 4px; }
+      .projText { font-size: 11px; color: #8A8A94; margin-top: 4px; }
       .chartTabs { display: flex; gap: 5px; margin-bottom: 12px; flex-wrap: wrap; }
       .chartTab {
-        flex: 1; min-width: 44px; background: #16161B; border: 1px solid #22222A; color: #6E6E78;
+        flex: 1; min-width: 44px; background: #16161B; border: 1px solid #22222A; color: #8A8A94;
         border-radius: 9px; padding: 8px 0; font-weight: 700; font-size: 11px; cursor: pointer; font-family: inherit;
       }
       .chartTab.active { background: #EDECE8; border-color: #EDECE8; color: #0D0D10; }
@@ -1360,14 +1464,14 @@ function Style() {
         background: #2E6FE0; color: #fff; font-size: 9px; padding: 2px 6px; border-radius: 5px;
         margin-left: 8px; vertical-align: middle; text-transform: uppercase; letter-spacing: 0.5px;
       }
-      .exTarget { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #6E6E78; }
+      .exTarget { font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #8A8A94; }
       .cue { font-size: 12px; color: #E8B93B; margin: 5px 0 3px; }
       .autoNote { font-size: 12px; color: #3DA35D; margin: 5px 0 0; font-family: 'JetBrains Mono', monospace; }
       .setHead, .setRow { display: grid; grid-template-columns: 28px 1fr 1fr 1fr 1fr; gap: 6px; align-items: center; margin-top: 6px; }
-      .setHead { color: #55555E; font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; }
+      .setHead { color: #85858F; font-size: 10px; text-transform: uppercase; letter-spacing: 0.8px; }
       .setRow.withDoh, .setHead:has(+ .setRow.withDoh) { grid-template-columns: 28px 1fr 1fr 1fr 1fr 40px; }
       .exCard:has(.withDoh) .setHead { grid-template-columns: 28px 1fr 1fr 1fr 1fr 40px; }
-      .setNum { color: #55555E; font-family: 'JetBrains Mono', monospace; font-size: 12px; text-align: center; }
+      .setNum { color: #85858F; font-family: 'JetBrains Mono', monospace; font-size: 12px; text-align: center; }
       .setInput {
         background: #0D0D10; border: 1px solid #26262E; color: #EDECE8; border-radius: 8px;
         padding: 8px 6px; font-family: 'JetBrains Mono', monospace; font-size: 13px; width: 100%; text-align: center;
@@ -1387,7 +1491,7 @@ function Style() {
       .timerDisp { font-family: 'JetBrains Mono', monospace; font-size: 24px; font-weight: 700; margin-right: 8px; min-width: 70px; }
       .timerDisp.hot { color: #E23D3D; }
 
-      .empty { color: #55555E; font-size: 13px; padding: 20px 0; text-align: center; }
+      .empty { color: #85858F; font-size: 13px; padding: 20px 0; text-align: center; }
 
       .dataBox {
         width: 100%; height: 90px; background: #0D0D10; border: 1px solid #26262E;
@@ -1400,7 +1504,7 @@ function Style() {
         background: none; border: none; color: #D8D7D2; font-size: 13.5px; padding: 7px 0;
         cursor: pointer; font-family: inherit; line-height: 1.4;
       }
-      .action.done { color: #55555E; text-decoration: line-through; }
+      .action.done { color: #85858F; text-decoration: line-through; }
       .actionBox {
         width: 18px; height: 18px; border: 1.5px solid #3A3A44; border-radius: 5px; flex-shrink: 0;
         display: flex; align-items: center; justify-content: center; font-size: 11px; color: #3DA35D; margin-top: 1px;
@@ -1412,11 +1516,20 @@ function Style() {
         display: flex; background: #111115; border-top: 1px solid #1E1E24; padding: 6px 8px 10px;
       }
       .navBtn {
-        flex: 1; background: none; border: none; color: #55555E; font-weight: 700;
+        flex: 1; background: none; border: none; color: #85858F; font-weight: 700;
         font-size: 12px; padding: 10px 0; cursor: pointer; font-family: inherit; border-radius: 10px;
         text-transform: uppercase; letter-spacing: 0.8px;
       }
       .navBtn.active { color: #EDECE8; background: #1C1C22; }
+
+      /* ---------- 12-month projection ---------- */
+      .yrRow { margin-bottom: 14px; }
+      .yrTrack { position: relative; height: 8px; margin-top: 6px; background: #0D0D10; border: 1px solid #22222A; border-radius: 5px; overflow: hidden; }
+      .yrRange, .yrSolid { position: absolute; top: 0; bottom: 0; }
+      .yrSolid { left: 0; }
+      .yrGoal { position: absolute; top: 0; bottom: 0; width: 2px; background: #EDECE8; }
+      .yrNote { font-size: 11px; line-height: 1.45; color: #8A8A94; margin-top: 4px; }
+      .yrTotal { border-top: 1px solid #22222A; padding-top: 12px; margin-top: 4px; }
 
       @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
     `}</style>
